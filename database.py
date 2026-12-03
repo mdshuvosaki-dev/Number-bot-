@@ -131,6 +131,48 @@ def get_user(user_id):
         return new_user
 
 
+def save_withdraw_number(user_id, method, number):
+    """ইউজারের মেথড-ভিত্তিক শেষ ব্যবহৃত নম্বর মনে রাখে (পরেরবার এক-ট্যাপে বেছে নিতে)।"""
+    if user_id in S.user_cache:
+        S.user_cache[user_id].setdefault("saved_numbers", {})[method] = number
+    if not db:
+        return
+    try:
+        db.collection('users').document(str(user_id)).set(
+            {"saved_numbers": {method: number}}, merge=True)
+    except Exception:
+        pass
+
+
+def record_withdraw_time(seconds):
+    """APPROVE পর্যন্ত কত সময় লাগল, তা রোলিং গড়ের জন্য Firestore-এ রাখে (সর্বোচ্চ শেষ ৩০টা)।"""
+    if not db:
+        return
+    try:
+        ref = db.collection('settings').document('withdraw_stats')
+        doc = ref.get()
+        times = (doc.to_dict() or {}).get("times", []) if doc.exists else []
+        times.append(seconds)
+        times = times[-30:]
+        ref.set({"times": times}, merge=True)
+    except Exception:
+        pass
+
+
+def get_avg_withdraw_minutes():
+    """গত সর্বোচ্চ ৩০টা APPROVE থেকে গড় সময় (মিনিট), ডেটা না থাকলে None।"""
+    if not db:
+        return None
+    try:
+        doc = db.collection('settings').document('withdraw_stats').get()
+        times = (doc.to_dict() or {}).get("times", []) if doc.exists else []
+        if not times:
+            return None
+        return round((sum(times) / len(times)) / 60, 1)
+    except Exception:
+        return None
+
+
 def update_balance(user_id, amount):
     if user_id in S.user_cache:
         S.user_cache[user_id]["balance"] = S.user_cache[user_id].get("balance", 0.0) + float(amount)
@@ -152,8 +194,7 @@ def add_referral(inviter_id, new_user_id):
             S.user_cache[inviter_id]["total_refers"] = S.user_cache[inviter_id].get("total_refers", 0) + 1
 
         from emojis import PEM
-        from text_utils import render_body_text
-        from telegram_api import send_message
+        from telegram_api import send_message, render_body_text
         ref_msg = (
             f"{PEM['gift']} <b>New Referral !</b>\n"
             f"------------------\n"
