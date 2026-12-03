@@ -40,8 +40,55 @@ from keyboards import (
     typed_panels_list_keyboard, build_traffic_ui, menu_edit_options_keyboard,
     menu_buttons_list_keyboard
 )
-from database import get_user, update_balance, register_user_local, is_user_banned
+from database import get_user, update_balance, register_user_local, is_user_banned, save_withdraw_number, record_withdraw_time, get_avg_withdraw_minutes
 from admin_handlers import handle_admin_callback
+
+
+def submit_manual_withdrawal(chat_id, msg, msg_id_to_edit, method, amount, number):
+    """bKash/Nagad ইত্যাদি (USDT ছাড়া) ম্যানুয়াল উইথড্র রিকোয়েস্ট তৈরি করে। টেক্সট দিয়ে
+    নম্বর দিলে এবং 'Use saved' বাটন দিয়ে, দুই জায়গা থেকেই এটা কল হয়।"""
+    req_id = f"W_{str(uuid.uuid4())[:6].upper()}"
+
+    first_name = msg.get("from", {}).get("first_name", "User")
+    last_name = msg.get("from", {}).get("last_name", "")
+    full_name = f"{first_name} {last_name}".strip()
+
+    update_balance(chat_id, -amount)
+    pending_withdrawals[req_id] = {
+        "user_id": chat_id, "amount": amount, "method": method, "number": number,
+        "full_name": full_name, "requested_at": time.time()}
+    save_withdraw_number(chat_id, method, number)
+
+    if db:
+        try:
+            db.collection('withdrawals').document(req_id).set({
+                "user_id": str(chat_id), "amount": amount, "method": method,
+                "number": number, "status": "pending", "timestamp": firestore.SERVER_TIMESTAMP})
+        except Exception:
+            pass
+
+    if bot_settings["w_group"]:
+        admin_msg = (f"🎙 <b>NEW WITHDRAWAL REQUEST</b>\n\n"
+                      f"👤 <b>USER:</b> <a href='tg://user?id={chat_id}'>{full_name}</a>\n"
+                      f"💳 <b>WITHDRAWAL:</b> {amount} TK\n🍏 <b>NUMBER:</b> <code>{number}</code>\n"
+                      f"🏦 <b>METHOD:</b> {method}\n🧾 <b>REQ ID:</b> {req_id}")
+        kb = {"inline_keyboard": [[
+            {"text": "APPROVE", "icon_custom_emoji_id": "5352694861990501856", "callback_data": f"wapp_{req_id}", "style": "success"},
+            {"text": "REJECT", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"wrej_{req_id}", "style": "danger"}]]}
+        send_message(bot_settings["w_group"], render_body_text(admin_msg), reply_markup=kb)
+
+    kb = {"inline_keyboard": [[{"text": "Close", "icon_custom_emoji_id": "5420130255174145507", "callback_data": "close_msg", "style": "danger"}]]}
+    success_text = (f"{PEM['ok']} Your withdrawal request has been submitted!\n\n"
+                     f"🧾 <b>Req ID:</b> {req_id}\n💰 <b>Amount:</b> {amount} ৳\n"
+                     f"🏦 <b>Method:</b> {method}\n📱 <b>Number:</b> <code>{number}</code>")
+
+    if msg_id_to_edit:
+        edit_message(chat_id, msg_id_to_edit, render_body_text(success_text), reply_markup=kb)
+    else:
+        send_message(chat_id, render_body_text(success_text), reply_markup=kb)
+
+    user_states.pop(chat_id, None)
+    temp_data.pop(chat_id, None)
 
 
 def handle_user_message(msg):
@@ -1314,8 +1361,20 @@ def handle_user_message(msg):
                     return
                 temp_data[chat_id]["amount"] = amount
                 user_states[chat_id] = "wait_for_withdraw_number"
+                method_now = temp_data[chat_id]["method"]
+                saved_num = get_user(chat_id).get("saved_numbers", {}).get(method_now)
                 if msg_id_to_edit:
-                    edit_message(chat_id, msg_id_to_edit, render_body_text(f"✅ Amount: {amount} ৳\n\n📱 Now send your <b>{temp_data[chat_id]['method']}</b> account number:"), reply_markup=get_cancel_kb())
+                    if saved_num:
+                        kb = {"inline_keyboard": [
+                            [{"text": f"Use saved: {saved_num}", "icon_custom_emoji_id": "5352694861990501856",
+                              "callback_data": "use_saved_wnum", "style": "success"}],
+                            [{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176",
+                              "callback_data": "cancel_state", "style": "danger"}]]}
+                        edit_message(chat_id, msg_id_to_edit, render_body_text(
+                            f"✅ Amount: {amount} ৳\n\n📱 Send your <b>{method_now}</b> number, "
+                            f"or tap below to use your saved one:"), reply_markup=kb)
+                    else:
+                        edit_message(chat_id, msg_id_to_edit, render_body_text(f"✅ Amount: {amount} ৳\n\n📱 Now send your <b>{method_now}</b> account number:"), reply_markup=get_cancel_kb())
             except ValueError:
                 if msg_id_to_edit: edit_message(chat_id, msg_id_to_edit, render_body_text("❌ Invalid amount!\n\n📝 Please send a valid number:"), reply_markup=get_cancel_kb())
             return
@@ -1372,42 +1431,7 @@ def handle_user_message(msg):
             if method == USDT_METHOD:
                 submit_usdt_request(chat_id, msg, msg_id_to_edit, amount, text)
                 return
-            number = text
-            req_id = f"W_{str(uuid.uuid4())[:6].upper()}"
-
-            first_name = msg.get("from", {}).get("first_name", "User")
-            last_name = msg.get("from", {}).get("last_name", "")
-            full_name = f"{first_name} {last_name}".strip()
-
-            update_balance(chat_id, -amount)
-            pending_withdrawals[req_id] = {"user_id": chat_id, "amount": amount, "method": method, "number": number, "full_name": full_name}
-
-            if db:
-                try:
-                    db.collection('withdrawals').document(req_id).set({
-                        "user_id": str(chat_id),
-                        "amount": amount,
-                        "method": method,
-                        "status": "pending",
-                        "timestamp": firestore.SERVER_TIMESTAMP
-                    })
-                except:
-                    pass
-
-            if bot_settings["w_group"]:
-                admin_msg = f"🎙 <b>NEW WITHDRAWAL REQUEST</b>\n\n👤 <b>USER:</b> <a href='tg://user?id={chat_id}'>{full_name}</a>\n💳 <b>WITHDRAWAL:</b> {amount} TK\n🍏 <b>NUMBER:</b> <code>{number}</code>\n🏦 <b>METHOD:</b> {method}\n\n🧾 <b>REQ ID:</b> {req_id}\n👨‍⚖️ <b>PROCESSED BY ADMIN</b>"
-                kb = {"inline_keyboard": [[{"text": "APPROVE", "icon_custom_emoji_id": "5352694861990501856", "callback_data": f"wapp_{req_id}", "style": "success"}, {"text": "REJECT", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"wrej_{req_id}", "style": "danger"}]]}
-                send_message(bot_settings["w_group"], render_body_text(admin_msg), reply_markup=kb)
-
-            kb = {"inline_keyboard": [[{"text": "Close", "icon_custom_emoji_id": "5420130255174145507", "callback_data": "close_msg", "style": "danger"}]]}
-            success_text = f"{PEM['ok']} Your withdrawal request has been submitted!\n\n🧾 <b>Req ID:</b> {req_id}\n💰 <b>Amount:</b> {amount} ৳\n🏦 <b>Method:</b> {method}\n📱 <b>Number:</b> <code>{number}</code>"
-
-            if msg_id_to_edit:
-                edit_message(chat_id, msg_id_to_edit, render_body_text(success_text), reply_markup=kb)
-            else:
-                send_message(chat_id, render_body_text(success_text), reply_markup=kb)
-
-            del user_states[chat_id]
+            submit_manual_withdrawal(chat_id, msg, msg_id_to_edit, method, amount, text)
             del temp_data[chat_id]
             return
 
@@ -1484,6 +1508,9 @@ def handle_user_message(msg):
 
         c_msg = bot_settings["custom_messages"].get("withdrawal", {})
         raw_txt = c_msg.get("text", "Withdrawal").replace("{bal}", str(bal)).replace("{total_otp}", str(u_data.get('total_otps', 0))).replace("{total_ref}", str(u_data.get('total_refers', 0))).replace("{min_w}", str(bot_settings['min_withdraw']))
+        avg_min = get_avg_withdraw_minutes()
+        if avg_min:
+            raw_txt += f"\n\n⚡ <i>Avg. payout time: ~{avg_min} min</i>"
         txt = render_body_text(raw_txt)
 
         kb = []
@@ -1876,6 +1903,23 @@ def handle_user_callback(call):
         return
 
     # =========================================================
+    # WITHDRAWAL: use a previously saved number
+    # =========================================================
+    if data == "use_saved_wnum":
+        if chat_id not in temp_data or user_states.get(chat_id) != "wait_for_withdraw_number":
+            answer_callback(call["id"], "This has expired, please start again.", True)
+            return
+        method = temp_data[chat_id]["method"]
+        amount = temp_data[chat_id]["amount"]
+        saved = get_user(chat_id).get("saved_numbers", {}).get(method)
+        if not saved:
+            answer_callback(call["id"], "No saved number found.", True)
+            return
+        submit_manual_withdrawal(chat_id, {"from": call.get("from", {})}, msg_id, method, amount, saved)
+        answer_callback(call["id"])
+        return
+
+    # =========================================================
     # WITHDRAWAL METHOD SELECT
     # =========================================================
     if data.startswith("sel_wm_"):
@@ -1889,7 +1933,9 @@ def handle_user_callback(call):
 
         temp_data[chat_id] = {"method": method, "balance": bal, "msg_id": msg_id}
         user_states[chat_id] = "wait_for_withdraw_amount"
-        edit_message(chat_id, msg_id, render_body_text(f"{PEM['ok']} Method: {method}\n💰 Available Balance: {bal} ৳\n\n📝 Enter the amount you want to withdraw (Min: {min_w} ৳):"), reply_markup=get_cancel_kb())
+        saved = get_user(chat_id).get("saved_numbers", {}).get(method)
+        note = f"\n💾 Saved number: <code>{saved}</code> (it will be offered after the amount)" if saved else ""
+        edit_message(chat_id, msg_id, render_body_text(f"{PEM['ok']} Method: {method}\n💰 Available Balance: {bal} ৳{note}\n\n📝 Enter the amount you want to withdraw (Min: {min_w} ৳):"), reply_markup=get_cancel_kb())
         answer_callback(call["id"])
         return
 
@@ -2354,7 +2400,22 @@ def handle_user_callback(call):
                 update_balance(u_id, amt)
                 send_message(u_id, render_body_text(f"❌ Your {amt} TK withdrawal request was rejected. Balance refunded."))
             else:
-                send_message(u_id, render_body_text(f"{PEM['ok']} Your {amt} TK withdrawal request has been paid successfully!"))
+                requested_at = req_data.get("requested_at")
+                if requested_at:
+                    record_withdraw_time(time.time() - requested_at)
+                import datetime as _dt
+                paid_on = _dt.datetime.now().strftime("%d %b %Y, %I:%M %p")
+                receipt = (f"━━━━━━━━━━━━━━━\n"
+                           f"《 ✅ <b>PAYMENT SUCCESSFUL</b> 》\n"
+                           f"━━━━━━━━━━━━━━━\n"
+                           f"💰 <b>Amount:</b> {amt} ৳\n"
+                           f"🏦 <b>Method:</b> {req_data.get('method', '')}\n"
+                           f"📱 <b>Number:</b> <code>{masked_num}</code>\n"
+                           f"🧾 <b>Req ID:</b> {req_id}\n"
+                           f"🗓 <b>Date:</b> {paid_on}\n"
+                           f"━━━━━━━━━━━━━━━\n"
+                           f"Thank you for using our service! 💙")
+                send_message(u_id, render_body_text(receipt))
 
             if db:
                 try:
