@@ -642,6 +642,17 @@ def handle_user_message(msg):
         # =========================================================
         # STEX KEY INPUT
         # =========================================================
+        elif state == "wait_for_add_keav_key" and text:
+            from keyboards import keav_control_keyboard
+            bot_settings["keav_keys"].append(text.strip())
+            from database import save_db
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(f"✅ KEAV SMS Token Added! Total Tokens: {len(bot_settings.get('keav_keys', []))}"), reply_markup=keav_control_keyboard())
+            del user_states[chat_id]
+            del temp_data[chat_id]
+            return
+
         elif state == "wait_for_add_stex_key" and text:
             bot_settings["stex_keys"].append(text.strip())
             from database import save_db
