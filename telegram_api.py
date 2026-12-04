@@ -27,7 +27,15 @@ def api_call(method, payload=None):
         res = sess.post(url, json=payload, timeout=(5, 40 if method == "getUpdates" else 15))
         data = res.json()
         if not data.get("ok") and method != "getUpdates":
-            print(f"⚠️ Telegram API {method} FAILED: {data.get('error_code')} {data.get('description')}")
+            desc = data.get("description", "")
+            print(f"⚠️ Telegram API {method} FAILED: {data.get('error_code')} {desc}")
+            # HTML entity/parse এরর হলে ঠিক কোন লেখা ভাঙছে তা এখনই দেখিয়ে দিই,
+            # পরে একই ভুল হলে আর অনুমান করতে হবে না
+            if "ENTITY_" in desc or "can't parse entities" in desc.lower():
+                raw_text = (payload or {}).get("text") or (
+                    (payload or {}).get("rich_message", {}) or {}).get("html", "")
+                cid = (payload or {}).get("chat_id")
+                print(f"   ↳ chat_id={cid}  text(first 300 chars)={raw_text[:300]!r}")
         return data
     except Exception as e:
         if not method.startswith("getUpdates"):
