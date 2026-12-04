@@ -3,10 +3,11 @@ import requests
 from collections import Counter
 from firebase_admin import firestore
 
-from config import STEX_BASE_URL, VOLTX_BASE_URL, ZENEX_BASE_URL, MINT_BASE_URL, db
+from config import STEX_BASE_URL, VOLTX_BASE_URL, ZENEX_BASE_URL, MINT_BASE_URL, KEAV_BASE_URL, db
 from settings import (
     bot_settings, user_active_sessions, processed_otps, recent_traffic,
     stex_assigned_numbers, voltx_assigned_numbers, zenex_assigned_numbers, mint_assigned_numbers,
+    keav_assigned_numbers,
     assigned_number_rates, panel_sessions
 )
 import settings as S
@@ -496,6 +497,146 @@ def voltx_sms_listener():
         except:
             pass
         time.sleep(5)
+
+
+# =========================================================
+# KEAV SMS LISTENER
+# =========================================================
+# ⚠️ KEAV এর /api/v1/cdrs রেসপন্সের আসল ফিল্ড-নাম ডকুমেন্টেশনে উদাহরণ JSON হিসেবে
+# দেখানো ছিল না (শুধু সংক্ষিপ্ত বিবরণ ও query প্যারামিটার পাওয়া গেছে)। তাই নিচে কয়েকটা
+# সম্ভাব্য ফিল্ড-নাম ধরে ধরে চেষ্টা করা হয়, আর প্রথম রেসপন্স মিলাতে না পারলে raw JSON
+# একবার লগে প্রিন্ট হবে — Render Logs দেখে প্রকৃত ফিল্ড-নাম জানালে এটা নিখুঁত করে দেওয়া যাবে।
+_keav_last_ts = {}
+_keav_logged_once = set()
+
+
+def _keav_extract(item):
+    def pick(*keys):
+        for k in keys:
+            if k in item and item[k] not in (None, ""):
+                return item[k]
+        return None
+    number = pick("number", "to", "did", "msisdn", "destination")
+    text = pick("text", "message", "body", "content", "sms", "msg")
+    mid = pick("id", "cdrId", "messageId", "sid", "uuid")
+    return number, text, mid
+
+
+def keav_sms_listener():
+    while True:
+        try:
+            keav_keys = bot_settings.get("keav_keys", [])
+            for api_key in keav_keys:
+                try:
+                    now = time.time()
+                    from_ts = _keav_last_ts.get(api_key, now - 300)  # প্রথমবার গত ৫ মিনিট থেকে
+                    from_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(from_ts))
+                    headers = {"Authorization": f"Bearer {api_key}"}
+                    res = requests.get(f"{KEAV_BASE_URL}/cdrs", headers=headers,
+                                        params={"from": from_str, "limit": 500}, timeout=15)
+                    resp_data = res.json()
+                    _keav_last_ts[api_key] = now
+
+                    items = resp_data if isinstance(resp_data, list) else (
+                        resp_data.get("data") or resp_data.get("cdrs") or
+                        resp_data.get("messages") or resp_data.get("items") or
+                        resp_data.get("results") or [])
+                    if not isinstance(items, list):
+                        items = []
+
+                    if items and api_key not in _keav_logged_once:
+                        sample_num, sample_text, sample_id = _keav_extract(items[0])
+                        if sample_num is None or sample_text is None:
+                            print(f"⚠️ KEAV: could not map fields, raw sample: {str(items[0])[:300]}")
+                        _keav_logged_once.add(api_key)
+
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        num, msg_text, keav_id = _keav_extract(item)
+                        if not num or not msg_text:
+                            continue
+                        num = str(num).replace("+", "")
+                        otp = extract_otp_code(msg_text) or "CODE"
+                        unique_id = f"KEAV_{num}_{keav_id or msg_text[:20]}"
+
+                        if unique_id in processed_otps:
+                            continue
+                        processed_otps.add(unique_id)
+                        if len(processed_otps) > 5000:
+                            processed_otps.clear()
+
+                        app_name = detect_service(msg_text) or "KEAV Service"
+                        char, iso = get_flag_and_code(num)
+                        app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
+                        current_time = time.time()
+
+                        recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
+                        recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
+                        save_local_db()
+
+                        display_num = f"+{num}" if not str(num).startswith("+") else str(num)
+                        masked = mask_number(display_num)
+                        lang = detect_language(msg_text)
+                        lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
+                        display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
+
+                        for fw in bot_settings.get("fw_groups", []):
+                            kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
+                            temp_row = []
+                            styles = ["danger", "success", "primary"]
+                            for i, btn in enumerate(fw.get("buttons", [])):
+                                b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
+                                if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
+                                temp_row.append(b_obj)
+                                if len(temp_row) == 2:
+                                    kb.append(temp_row)
+                                    temp_row = []
+                            if temp_row: kb.append(temp_row)
+                            kb = add_brand_buttons(kb)
+                            send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
+
+                        owner_id = None
+                        clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
+
+                        for uid, session_data in user_active_sessions.items():
+                            for act_num in session_data.get("nums", []):
+                                act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
+                                if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
+                                    owner_id = uid
+                                    break
+                            if owner_id: break
+
+                        if not owner_id:
+                            for kv_n, n_owner in keav_assigned_numbers.items():
+                                clean_kv = str(kv_n).replace("+", "").replace(" ", "").replace("-", "").strip()
+                                if clean_kv == clean_api_num or (len(clean_kv) >= 8 and clean_kv.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_kv[-8:])):
+                                    owner_id = n_owner
+                                    break
+
+                        if owner_id:
+                            inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
+                            inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
+
+                            reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
+                            if reward > 0:
+                                update_balance(owner_id, reward)
+                                inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
+
+                            send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
+
+                            if db:
+                                try:
+                                    db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
+                                    if owner_id in S.user_cache:
+                                        S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
+                                except Exception:
+                                    pass
+                except Exception as e:
+                    print(f"⚠️ KEAV listener error: {repr(e)[:200]}")
+        except Exception as e:
+            print(f"⚠️ KEAV listener outer error: {repr(e)[:200]}")
+        time.sleep(7)
 
 
 # =========================================================
