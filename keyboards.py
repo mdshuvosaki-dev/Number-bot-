@@ -77,6 +77,7 @@ def system_settings_keyboard():
          {"text": "Voltx Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "voltx_control", "style": "primary"}],
         [{"text": "Zenex Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "zenex_control", "style": "success"},
          {"text": "Mint Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "mint_control", "style": "primary"}],
+        [{"text": "KEAV Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "keav_control", "style": "success"}],
         [{"text": "Force Join System", "icon_custom_emoji_id": "5420517437885943844", "callback_data": "manage_fj", "style": "primary"},
          {"text": "Admin Management", "icon_custom_emoji_id": "5420145051336485498", "callback_data": "manage_admins", "style": "danger"}],
         [{"text": "OTP Group", "icon_custom_emoji_id": "5190447043545438788", "callback_data": "manage_otp_groups", "style": "danger"},
@@ -203,6 +204,14 @@ def stex_control_keyboard():
         [{"text": "Manage StexSMS Services", "icon_custom_emoji_id": "5192739271886282680", "callback_data": "manage_stex_srv", "style": "success"}],
         [{"text": f"Auto Range: {auto_status}", "icon_custom_emoji_id": auto_emoji, "callback_data": "toggle_stex_auto", "style": "primary"},
          {"text": "Search Country", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "stex_search_country", "style": "primary"}],
+        [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "primary"}]
+    ]}
+
+
+def keav_control_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "Add KEAV Token", "icon_custom_emoji_id": "5420323438508155202", "callback_data": "add_keav_key", "style": "success"},
+         {"text": "View/Del Tokens", "icon_custom_emoji_id": "5422557736330106570", "callback_data": "view_keav_keys", "style": "danger"}],
         [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "primary"}]
     ]}
 
