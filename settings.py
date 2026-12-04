@@ -29,6 +29,7 @@ bot_settings = {
     "zenex_services": {},
     "mint_services": {},
     "mint_search_countries": [],
+    "keav_keys": [],
     "premium_flags": {
         "1": {"char": "🇺🇸", "iso": "US", "name": "United States", "id": "5913463998522592692"},
         "880": {"char": "🇧🇩", "iso": "BD", "name": "Bangladesh", "id": "5911365056594973179"},
@@ -53,7 +54,7 @@ FS_KEYS = [
     "fj_on", "fj_channels", "voltx_auto", "stex_auto", "zenex_auto", "mint_auto",
     "zenex_keys", "zenex_services", "zenex_search_countries",
     "mint_keys", "mint_services", "mint_search_countries", "stock_icons", "stock_gif",
-    "premium_flags", "premium_apps"
+    "premium_flags", "premium_apps", "keav_keys"
 ]
 
 # ==========================================
@@ -63,6 +64,7 @@ number_batches = {}
 used_numbers_list = []
 stex_assigned_numbers = {}
 voltx_assigned_numbers = {}
+keav_assigned_numbers = {}
 zenex_assigned_numbers = {}
 mint_assigned_numbers = {}
 total_uploaded_stats = 0
