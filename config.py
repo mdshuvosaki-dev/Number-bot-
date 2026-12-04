@@ -17,6 +17,7 @@ DB_FILE = "bot_data.json"
 # Panel API Base URLs
 STEX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tness/@public/api"
 VOLTX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api"
+KEAV_BASE_URL = "http://144.225.242.190/api/v1"  # ⚠️ HTTP (অরক্ষিত); প্যানেলে HTTPS চালু করা গেলে এখানে বদলান
 ZENEX_BASE_URL = "https://api.zenexnetwork.com"
 MINT_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnemn/@public/api"
 
