@@ -11,7 +11,8 @@ from admin_handlers import handle_admin_callback
 from listeners import (
     panel_monitor_thread, global_sms_listener, stex_console_listener,
     voltx_sms_listener, voltx_console_listener, zenex_sms_listener,
-    zenex_console_listener, mint_sms_listener, mint_console_listener
+    zenex_console_listener, mint_sms_listener, mint_console_listener,
+    keav_sms_listener
 )
 import threading
 import settings as S
@@ -177,6 +178,7 @@ def main():
     threading.Thread(target=zenex_console_listener, daemon=True).start()
     threading.Thread(target=mint_sms_listener, daemon=True).start()
     threading.Thread(target=mint_console_listener, daemon=True).start()
+    threading.Thread(target=keav_sms_listener, daemon=True).start()
     print("📡 Background APIs & Global SMS Listener Started!")
 
     executor = ThreadPoolExecutor(max_workers=500)
