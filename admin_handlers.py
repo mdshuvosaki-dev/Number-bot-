@@ -20,7 +20,7 @@ from keyboards import (
     user_management_keyboard, get_user_management_text,
     menu_design_list_keyboard, menu_edit_options_keyboard, menu_buttons_list_keyboard,
     emoji_settings_keyboard, fj_settings_keyboard, admin_settings_keyboard,
-    otp_groups_list_keyboard, stex_control_keyboard, voltx_control_keyboard,
+    otp_groups_list_keyboard, stex_control_keyboard, voltx_control_keyboard, keav_control_keyboard,
     zenex_control_keyboard, mint_control_keyboard, dxa_control_keyboard, w_methods_keyboard,
     typed_panels_list_keyboard, panel_config_keyboard, specific_fw_group_keyboard,
     build_traffic_ui, get_cancel_kb
@@ -318,6 +318,36 @@ def handle_admin_callback(call, chat_id, msg_id, data):
         edit_message(chat_id, msg_id, render_body_text("🧪 <b>Test Mode</b>\n\n📝 Send the Service Name (e.g., IG):"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "danger"}]]})
         return True
         
+    # ---------------- KEAV SMS CONTROL ----------------
+    if data == "keav_control":
+        edit_message(chat_id, msg_id, render_body_text(f"🌐 <b>KEAV SMS Control Panel</b>\n\nTotal Tokens: {len(bot_settings.get('keav_keys', []))}\nManage your KEAV SMS API tokens below:"), reply_markup=keav_control_keyboard())
+        return True
+
+    if data == "add_keav_key":
+        user_states[chat_id] = "wait_for_add_keav_key"
+        temp_data[chat_id] = {"msg_id": msg_id}
+        edit_message(chat_id, msg_id, render_body_text("📝 Send the new KEAV SMS API token (e.g. KEAVSMS_...):"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "keav_control", "style": "danger"}]]})
+        return True
+
+    if data == "view_keav_keys":
+        kb = []
+        for idx, key in enumerate(bot_settings.get("keav_keys", [])):
+            safe_name = key[:14] + "..." if len(key) > 14 else key
+            kb.append([{"text": f"Delete {safe_name}", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"del_keav_{idx}", "style": "danger"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "keav_control", "style": "primary"}])
+        edit_message(chat_id, msg_id, render_body_text("🗑 <b>Select KEAV Token to Delete:</b>"), reply_markup={"inline_keyboard": kb})
+        return True
+
+    if data.startswith("del_keav_"):
+        idx = int(data.split("_")[2])
+        if 0 <= idx < len(bot_settings.get("keav_keys", [])):
+            del bot_settings["keav_keys"][idx]
+            from database import save_db
+            save_db()
+            answer_callback(call["id"], "✅ KEAV Token Deleted!", show_alert=True)
+            handle_admin_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_keav_keys", "id": call["id"]}, chat_id, msg_id, "view_keav_keys")
+        return True
+
     # ---------------- STEXSMS CONTROL ----------------
     if data == "stex_control":
         edit_message(chat_id, msg_id, render_body_text(f"🌐 <b>StexSMS Control Panel</b>\n\nTotal API Keys: {len(bot_settings.get('stex_keys', []))}\nManage your StexSMS API Keys below:"), reply_markup=stex_control_keyboard())
