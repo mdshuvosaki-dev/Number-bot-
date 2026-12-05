@@ -43,6 +43,19 @@ def api_call(method, payload=None):
         return {}
 
 
+def get_display_name(user_id):
+    """ইউজারের বর্তমান নাম আনে (getChat দিয়ে); ব্যর্থ হলে 'User'।"""
+    try:
+        res = api_call("getChat", {"chat_id": user_id})
+        if res.get("ok"):
+            r = res["result"]
+            name = f'{r.get("first_name", "")} {r.get("last_name", "")}'.strip()
+            return name or r.get("username") or "User"
+    except Exception:
+        pass
+    return "User"
+
+
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": True}
     if reply_markup: payload["reply_markup"] = reply_markup
