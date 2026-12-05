@@ -56,8 +56,8 @@ def get_flag_info_html(num_or_iso, return_full_name=False):
 
 def mask_number(num):
     clean = num.replace("+", "").replace(" ", "")
-    if len(clean) > 6: return f"{clean[:3]}DXA{clean[-3:]}"
-    elif len(clean) > 2: return f"{clean[:1]}DXA{clean[-1:]}"
+    if len(clean) > 6: return f"{clean[:3]}MUS{clean[-3:]}"
+    elif len(clean) > 2: return f"{clean[:1]}MUS{clean[-1:]}"
     return clean
 
 
