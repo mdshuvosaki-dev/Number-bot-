@@ -12,12 +12,12 @@ from settings import (
 )
 import settings as S
 from emojis import LANG_MAP, PEM
-from telegram_api import send_message, render_body_text, add_brand_buttons
+from telegram_api import send_message, render_body_text, add_brand_buttons, get_display_name
 from text_utils import (
     detect_language, detect_service, get_flag_and_code,
     get_flag_info_html, get_service_info_html, mask_number, extract_otp_code
 )
-from database import update_balance, save_local_db, save_db
+from database import update_balance, save_local_db, save_db, get_user
 from panel_parser import parse_panel_response, fetch_cpt_panel_cdrs, attempt_auto_login
 
 
@@ -191,6 +191,126 @@ def panel_monitor_thread():
 # =========================================================
 # STEX GLOBAL SMS LISTENER (success-otp)
 # =========================================================
+def deliver_otp_result(num, msg_text, app_name_hint=None):
+    """
+    সব প্রোভাইডার (Stex/VoltX/Zenex/Mint/KEAV) একই জায়গা থেকে এটা কল করে:
+    - গ্রুপে ফরওয়ার্ড করে (নম্বরের মালিকের নাম ও নতুন যোগ হওয়া টাকাসহ)
+    - মালিকের ইনবক্সে পাঠায় (যোগ হওয়া টাকা ও বর্তমান ব্যালেন্সসহ)
+    - OTP কাউন্ট বাড়ায়
+    dedup (processed_otps/unique_id) প্রতিটা লিসেনার নিজে আগেই করে নেয়; এই ফাংশন
+    একই OTP দুইবার কল হলেও আবার ফরওয়ার্ড/ক্রেডিট করে দেবে, তাই কলার-ই দায়িত্বে থাকে।
+    """
+    otp = extract_otp_code(msg_text) or "CODE"
+    app_name = app_name_hint or detect_service(msg_text) or "OTP Service"
+    char, iso = get_flag_and_code(num)
+    app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
+    current_time = time.time()
+
+    recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
+    recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
+    save_local_db()
+
+    display_num = f"+{num}" if not str(num).startswith("+") else str(num)
+    masked = mask_number(display_num)
+    lang = detect_language(msg_text)
+    lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
+
+    # ---- মালিক খোঁজা (গ্রুপ মেসেজ বানানোর আগেই, যাতে নাম/রিওয়ার্ড গ্রুপেও দেখানো যায়) ----
+    owner_id = None
+    clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
+
+    for uid, session_data in user_active_sessions.items():
+        for act_num in session_data.get("nums", []):
+            act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
+            if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
+                owner_id = uid
+                break
+        if owner_id:
+            break
+
+    if not owner_id:
+        for mapping in (stex_assigned_numbers, voltx_assigned_numbers, zenex_assigned_numbers, mint_assigned_numbers, keav_assigned_numbers):
+            for a_n, n_owner in mapping.items():
+                clean_a = str(a_n).replace("+", "").replace(" ", "").replace("-", "").strip()
+                if clean_a == clean_api_num or (len(clean_a) >= 8 and clean_a.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_a[-8:])):
+                    owner_id = n_owner
+                    break
+            if owner_id:
+                break
+
+    reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0))) if owner_id else 0.0
+    owner_name = None
+    if owner_id:
+        try:
+            owner_name = get_display_name(owner_id)
+        except Exception:
+            owner_name = None
+
+    # ---- গ্রুপ মেসেজ: মালিকের নাম + নতুন যোগ হওয়া টাকা + ব্যালেন্স (সবসময়, ০ হলেও) ----
+    pre_bal = None
+    if owner_id:
+        try:
+            pre_bal = get_user(owner_id).get("balance", 0.0)
+        except Exception:
+            pre_bal = None
+
+    group_lines = [f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}"]
+    if owner_name:
+        group_lines.append(f"👤 {owner_name}")
+    if owner_id:
+        group_lines.append(f"💰 Added: {reward} tk")
+        if pre_bal is not None:
+            group_lines.append(f"🏦 Balance: {round(pre_bal + reward, 4)} tk")
+    display_msg = render_body_text("\n".join(group_lines))
+
+    for fw in bot_settings.get("fw_groups", []):
+        kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
+        temp_row = []
+        styles = ["danger", "success", "primary"]
+        for i, btn in enumerate(fw.get("buttons", [])):
+            b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
+            if "icon_custom_emoji_id" in btn:
+                b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
+            temp_row.append(b_obj)
+            if len(temp_row) == 2:
+                kb.append(temp_row)
+                temp_row = []
+        if temp_row:
+            kb.append(temp_row)
+        kb = add_brand_buttons(kb)
+        send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
+
+    # ---- ইনবক্স মেসেজ: যোগ হওয়া টাকা + বর্তমান ব্যালেন্স (সবসময়, ০ হলেও) ----
+    if owner_id:
+        if reward > 0:
+            update_balance(owner_id, reward)
+
+        try:
+            bal = get_user(owner_id).get("balance", 0.0)
+        except Exception:
+            bal = None
+
+        inbox_lines = [f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}"]
+        inbox_lines.append(f"💰 Added: {reward} tk")
+        if bal is not None:
+            inbox_lines.append(f"🏦 Balance: {bal} tk")
+        inbox_msg = render_body_text("\n".join(inbox_lines))
+
+        inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
+        if reward > 0:
+            inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
+
+        send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
+
+        if db:
+            try:
+                db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
+                if owner_id in S.user_cache:
+                    S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
+            except Exception:
+                pass
+
+
 def global_sms_listener():
     while True:
         try:
@@ -218,73 +338,7 @@ def global_sms_listener():
                                 processed_otps.add(unique_id)
                                 if len(processed_otps) > 5000: processed_otps.clear()
 
-                                char, iso = get_flag_and_code(num)
-                                app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
-                                current_time = time.time()
-
-                                recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
-                                recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
-                                save_local_db()
-
-                                display_num = f"+{num}" if not str(num).startswith("+") else str(num)
-                                masked = mask_number(display_num)
-                                lang = detect_language(msg_text)
-
-                                lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
-
-                                for fw in bot_settings.get("fw_groups", []):
-                                    kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
-                                    temp_row = []
-                                    styles = ["danger", "success", "primary"]
-                                    for i, btn in enumerate(fw.get("buttons", [])):
-                                        b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
-                                        if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
-                                        temp_row.append(b_obj)
-                                        if len(temp_row) == 2:
-                                            kb.append(temp_row)
-                                            temp_row = []
-                                    if temp_row: kb.append(temp_row)
-                                    kb = add_brand_buttons(kb)
-                                    send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
-
-                                owner_id = None
-                                clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
-
-                                for uid, session_data in user_active_sessions.items():
-                                    for act_num in session_data.get("nums", []):
-                                        act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
-                                            owner_id = uid
-                                            break
-                                    if owner_id: break
-
-                                if not owner_id:
-                                    for stex_n, n_owner in stex_assigned_numbers.items():
-                                        clean_stex = str(stex_n).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if clean_stex == clean_api_num or (len(clean_stex) >= 8 and clean_stex.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_stex[-8:])):
-                                            owner_id = n_owner
-                                            break
-
-                                if owner_id:
-                                    lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                    inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
-                                    inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
-
-                                    reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
-                                    if reward > 0:
-                                        update_balance(owner_id, reward)
-                                        inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
-
-                                    send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
-
-                                    if db:
-                                        try:
-                                            db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
-                                            if owner_id in S.user_cache:
-                                                S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
-                                        except:
-                                            pass
+                                deliver_otp_result(num, msg_text, app_name)
                 except:
                     pass
         except:
@@ -321,73 +375,7 @@ def mint_sms_listener():
                                 processed_otps.add(unique_id)
                                 if len(processed_otps) > 5000: processed_otps.clear()
 
-                                char, iso = get_flag_and_code(num)
-                                app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
-                                current_time = time.time()
-
-                                recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
-                                recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
-                                save_local_db()
-
-                                display_num = f"+{num}" if not str(num).startswith("+") else str(num)
-                                masked = mask_number(display_num)
-                                lang = detect_language(msg_text)
-
-                                lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
-
-                                for fw in bot_settings.get("fw_groups", []):
-                                    kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
-                                    temp_row = []
-                                    styles = ["danger", "success", "primary"]
-                                    for i, btn in enumerate(fw.get("buttons", [])):
-                                        b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
-                                        if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
-                                        temp_row.append(b_obj)
-                                        if len(temp_row) == 2:
-                                            kb.append(temp_row)
-                                            temp_row = []
-                                    if temp_row: kb.append(temp_row)
-                                    kb = add_brand_buttons(kb)
-                                    send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
-
-                                owner_id = None
-                                clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
-
-                                for uid, session_data in user_active_sessions.items():
-                                    for act_num in session_data.get("nums", []):
-                                        act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
-                                            owner_id = uid
-                                            break
-                                    if owner_id: break
-
-                                if not owner_id:
-                                    for mnt_n, n_owner in mint_assigned_numbers.items():
-                                        clean_mnt = str(mnt_n).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if clean_mnt == clean_api_num or (len(clean_mnt) >= 8 and clean_mnt.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_mnt[-8:])):
-                                            owner_id = n_owner
-                                            break
-
-                                if owner_id:
-                                    lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                    inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
-                                    inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
-
-                                    reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
-                                    if reward > 0:
-                                        update_balance(owner_id, reward)
-                                        inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
-
-                                    send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
-
-                                    if db:
-                                        try:
-                                            db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
-                                            if owner_id in S.user_cache:
-                                                S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
-                                        except:
-                                            pass
+                                deliver_otp_result(num, msg_text, app_name)
                 except:
                     pass
         except:
@@ -425,73 +413,7 @@ def voltx_sms_listener():
                                 processed_otps.add(unique_id)
                                 if len(processed_otps) > 5000: processed_otps.clear()
 
-                                char, iso = get_flag_and_code(num)
-                                app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
-                                current_time = time.time()
-
-                                recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
-                                recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
-                                save_local_db()
-
-                                display_num = f"+{num}" if not str(num).startswith("+") else str(num)
-                                masked = mask_number(display_num)
-                                lang = detect_language(msg_text)
-
-                                lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
-
-                                for fw in bot_settings.get("fw_groups", []):
-                                    kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
-                                    temp_row = []
-                                    styles = ["danger", "success", "primary"]
-                                    for i, btn in enumerate(fw.get("buttons", [])):
-                                        b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
-                                        if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
-                                        temp_row.append(b_obj)
-                                        if len(temp_row) == 2:
-                                            kb.append(temp_row)
-                                            temp_row = []
-                                    if temp_row: kb.append(temp_row)
-                                    kb = add_brand_buttons(kb)
-                                    send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
-
-                                owner_id = None
-                                clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
-
-                                for uid, session_data in user_active_sessions.items():
-                                    for act_num in session_data.get("nums", []):
-                                        act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
-                                            owner_id = uid
-                                            break
-                                    if owner_id: break
-
-                                if not owner_id:
-                                    for vtx_n, n_owner in voltx_assigned_numbers.items():
-                                        clean_vtx = str(vtx_n).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if clean_vtx == clean_api_num or (len(clean_vtx) >= 8 and clean_vtx.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_vtx[-8:])):
-                                            owner_id = n_owner
-                                            break
-
-                                if owner_id:
-                                    lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                    inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
-                                    inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
-
-                                    reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
-                                    if reward > 0:
-                                        update_balance(owner_id, reward)
-                                        inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
-
-                                    send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
-
-                                    if db:
-                                        try:
-                                            db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
-                                            if owner_id in S.user_cache:
-                                                S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
-                                        except:
-                                            pass
+                                deliver_otp_result(num, msg_text, app_name)
                 except:
                     pass
         except:
@@ -566,72 +488,7 @@ def keav_sms_listener():
                         if len(processed_otps) > 5000:
                             processed_otps.clear()
 
-                        app_name = detect_service(msg_text) or "KEAV Service"
-                        char, iso = get_flag_and_code(num)
-                        app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
-                        current_time = time.time()
-
-                        recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
-                        recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
-                        save_local_db()
-
-                        display_num = f"+{num}" if not str(num).startswith("+") else str(num)
-                        masked = mask_number(display_num)
-                        lang = detect_language(msg_text)
-                        lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                        display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
-
-                        for fw in bot_settings.get("fw_groups", []):
-                            kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
-                            temp_row = []
-                            styles = ["danger", "success", "primary"]
-                            for i, btn in enumerate(fw.get("buttons", [])):
-                                b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
-                                if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
-                                temp_row.append(b_obj)
-                                if len(temp_row) == 2:
-                                    kb.append(temp_row)
-                                    temp_row = []
-                            if temp_row: kb.append(temp_row)
-                            kb = add_brand_buttons(kb)
-                            send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
-
-                        owner_id = None
-                        clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
-
-                        for uid, session_data in user_active_sessions.items():
-                            for act_num in session_data.get("nums", []):
-                                act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
-                                    owner_id = uid
-                                    break
-                            if owner_id: break
-
-                        if not owner_id:
-                            for kv_n, n_owner in keav_assigned_numbers.items():
-                                clean_kv = str(kv_n).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                if clean_kv == clean_api_num or (len(clean_kv) >= 8 and clean_kv.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_kv[-8:])):
-                                    owner_id = n_owner
-                                    break
-
-                        if owner_id:
-                            inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
-                            inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
-
-                            reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
-                            if reward > 0:
-                                update_balance(owner_id, reward)
-                                inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
-
-                            send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
-
-                            if db:
-                                try:
-                                    db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
-                                    if owner_id in S.user_cache:
-                                        S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
-                                except Exception:
-                                    pass
+                        deliver_otp_result(num, msg_text, app_name)
                 except Exception as e:
                     print(f"⚠️ KEAV listener error: {repr(e)[:200]}")
         except Exception as e:
@@ -669,72 +526,7 @@ def zenex_sms_listener():
                                 processed_otps.add(unique_id)
                                 if len(processed_otps) > 5000: processed_otps.clear()
 
-                                char, iso = get_flag_and_code(num)
-                                app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
-                                current_time = time.time()
-
-                                recent_traffic[:] = [t for t in recent_traffic if current_time - t.get("time", 0) <= 3600]
-                                recent_traffic.append({"service": app_full_name, "iso": iso, "flag": char, "number": num, "time": current_time})
-                                save_local_db()
-
-                                display_num = f"+{num}" if not str(num).startswith("+") else str(num)
-                                masked = mask_number(display_num)
-                                lang = detect_language(msg_text)
-
-                                lang_name = LANG_MAP.get(lang, "English") if 'LANG_MAP' in globals() else lang.replace("#", "")
-                                display_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {masked} | 💬 {lang_name}")
-
-                                for fw in bot_settings.get("fw_groups", []):
-                                    kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5296369303661067030", "copy_text": {"text": otp}, "style": "success"}]]
-                                    temp_row = []
-                                    styles = ["danger", "success", "primary"]
-                                    for i, btn in enumerate(fw.get("buttons", [])):
-                                        b_obj = {"text": btn["text"], "url": btn["url"], "style": styles[i % 3]}
-                                        if "icon_custom_emoji_id" in btn: b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
-                                        temp_row.append(b_obj)
-                                        if len(temp_row) == 2:
-                                            kb.append(temp_row)
-                                            temp_row = []
-                                    if temp_row: kb.append(temp_row)
-                                    kb = add_brand_buttons(kb)
-                                    send_message(fw["chat_id"], display_msg, reply_markup={"inline_keyboard": kb})
-
-                                owner_id = None
-                                clean_api_num = str(num).replace("+", "").replace(" ", "").replace("-", "").strip()
-
-                                for uid, session_data in user_active_sessions.items():
-                                    for act_num in session_data.get("nums", []):
-                                        act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if act_clean == clean_api_num or (len(act_clean) >= 8 and act_clean.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(act_clean[-8:])):
-                                            owner_id = uid
-                                            break
-                                    if owner_id: break
-
-                                if not owner_id:
-                                    for znx_n, n_owner in zenex_assigned_numbers.items():
-                                        clean_znx = str(znx_n).replace("+", "").replace(" ", "").replace("-", "").strip()
-                                        if clean_znx == clean_api_num or (len(clean_znx) >= 8 and clean_znx.endswith(clean_api_num[-8:])) or (len(clean_api_num) >= 8 and clean_api_num.endswith(clean_znx[-8:])):
-                                            owner_id = n_owner
-                                            break
-
-                                if owner_id:
-                                    inbox_msg = render_body_text(f"{get_flag_info_html(display_num)} {iso} | {prem_app_html} {display_num} | 💬 {lang_name}")
-                                    inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
-
-                                    reward = float(assigned_number_rates.get(num, bot_settings.get("otp_reward", 0.0)))
-                                    if reward > 0:
-                                        update_balance(owner_id, reward)
-                                        inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
-
-                                    send_message(owner_id, inbox_msg, reply_markup={"inline_keyboard": inbox_kb})
-
-                                    if db:
-                                        try:
-                                            db.collection('users').document(str(owner_id)).update({"total_otps": firestore.Increment(1)})
-                                            if owner_id in S.user_cache:
-                                                S.user_cache[owner_id]["total_otps"] = S.user_cache[owner_id].get("total_otps", 0) + 1
-                                        except:
-                                            pass
+                                deliver_otp_result(num, msg_text, app_name)
                 except:
                     pass
         except:
